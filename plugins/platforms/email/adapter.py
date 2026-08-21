@@ -919,6 +919,23 @@ class EmailAdapter(BasePlatformAdapter):
                 # _close_imap guarantees the socket dies even when logout()
                 # raises IMAP4.abort on a broken connection (#79889).
                 _close_imap(imap)
+        except ssl.SSLEOFError as e:
+            # A transient IMAP SSL EOF (``[SSL: UNEXPECTED_EOF_WHILE_READING]``)
+            # is a fleeting TLS/network hiccup — NOT a mailbox fault. Routing it
+            # through the fatal-error hook used to produce the gateway's
+            # "Fatal email adapter error (email_imap_fetch_failed)" log and
+            # (on older builds) terminate the whole gateway, exactly the
+            # 2026-08-20 crash class in t_e6d8d0e6. A transient EOF must never
+            # fatally flag the gateway: log it as a recoverable warning and
+            # return. The connection is rebuilt on every poll, so the next
+            # interval simply reconnects and retries — no reconnect/backoff
+            # machinery required (#80016 stays covered for genuine failures).
+            logger.warning(
+                "[Email] Recoverable IMAP fetch hiccup (transient SSL EOF); "
+                "will retry on next poll: %s",
+                e,
+            )
+            return results
         except Exception as e:
             logger.error("[Email] IMAP fetch error: %s", e)
             self._last_fetch_failed = True
