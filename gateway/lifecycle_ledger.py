@@ -194,6 +194,14 @@ def detect_unclean_exit(home: Optional[Path] = None) -> Optional[Dict[str, Any]]
         "prior_start_time": sentinel.get("start_time"),
     }
 
+    # A SIGTERM received during a host reboot/halt was annotated synchronously
+    # by the signal handler (mark_host_shutdown_in_progress) so that even a
+    # drain that gets SIGKILLed by systemd's stop timeout is reclassified as an
+    # expected host shutdown rather than a spurious unclean death.  See
+    # t_f13b3239.
+    if sentinel.get("host_shutdown"):
+        evidence["host_shutdown"] = True
+
     # Enrich with the last heartbeat: when did the loop last prove liveness,
     # and what did memory look like at that moment?
     try:
@@ -233,23 +241,47 @@ def record_startup(home: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     try:
         evidence = detect_unclean_exit(home)
         if evidence is not None:
-            record = {
-                "ts": datetime.now(timezone.utc).isoformat(),
-                "tag": "gateway.previous_unclean_exit",
-                "pid": os.getpid(),
-                **evidence,
-            }
-            _append_exit_diag(record, home)
-            logger.warning(
-                "Previous gateway life (pid=%s, started_at=%s) exited UNCLEANLY "
-                "(no exit path ran — SIGKILL / OOM / VM death). "
-                "last_heartbeat_at=%s last_mem=%s suspected_oom=%s",
-                evidence.get("prior_pid"),
-                evidence.get("prior_started_at"),
-                evidence.get("last_heartbeat_at"),
-                evidence.get("last_heartbeat_mem"),
-                evidence.get("suspected_oom", False),
-            )
+            # A host-shutdown reclassification: the prior life received SIGTERM
+            # during a system reboot/halt and annotated the sentinel
+            # synchronously, so a drain that got SIGKILLed by systemd's stop
+            # timeout is NOT a spurious unclean death.  Emit a distinct
+            # ``gateway.previous_host_shutdown`` record instead of
+            # ``gateway.previous_unclean_exit`` (t_f13b3239).  Genuine crashes
+            # (SIGKILL, OOM, assertion — no handler annotation) still take the
+            # unclean path below.
+            if evidence.get("host_shutdown"):
+                record = {
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "tag": "gateway.previous_host_shutdown",
+                    "pid": os.getpid(),
+                    **evidence,
+                }
+                _append_exit_diag(record, home)
+                logger.info(
+                    "Previous gateway life (pid=%s, started_at=%s) ended during a "
+                    "HOST SHUTDOWN/REBOOT (SIGTERM received while the system was "
+                    "stopping) — reclassified as expected, not an unclean death.",
+                    evidence.get("prior_pid"),
+                    evidence.get("prior_started_at"),
+                )
+            else:
+                record = {
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "tag": "gateway.previous_unclean_exit",
+                    "pid": os.getpid(),
+                    **evidence,
+                }
+                _append_exit_diag(record, home)
+                logger.warning(
+                    "Previous gateway life (pid=%s, started_at=%s) exited UNCLEANLY "
+                    "(no exit path ran — SIGKILL / OOM / VM death). "
+                    "last_heartbeat_at=%s last_mem=%s suspected_oom=%s",
+                    evidence.get("prior_pid"),
+                    evidence.get("prior_started_at"),
+                    evidence.get("last_heartbeat_at"),
+                    evidence.get("last_heartbeat_mem"),
+                    evidence.get("suspected_oom", False),
+                )
     except Exception:
         logger.debug("Unclean-exit detection failed", exc_info=True)
 
@@ -268,9 +300,17 @@ def record_startup(home: Optional[Path] = None) -> Optional[Dict[str, Any]]:
         # (NS-656).  Scoped to this life only — the next clean exit or
         # boot rewrites the sentinel and the flags age out with it.
         if evidence is not None:
-            claim["prior_unclean_exit"] = True
-            if evidence.get("suspected_oom"):
-                claim["prior_suspected_oom"] = True
+            # A host-shutdown reclassification is an EXPECTED death, not an
+            # unclean one (t_f13b3239) — do not surface the misleading
+            # prior_unclean_exit flag to /api/status.  Still carry the
+            # host_shutdown marker forward so downstream tooling can report
+            # "restarted after host reboot" if it wants to.
+            if evidence.get("host_shutdown"):
+                claim["prior_host_shutdown"] = True
+            else:
+                claim["prior_unclean_exit"] = True
+                if evidence.get("suspected_oom"):
+                    claim["prior_suspected_oom"] = True
         _write_sentinel(claim, home)
     except Exception:
         logger.debug("Failed to claim lifecycle sentinel", exc_info=True)
@@ -308,6 +348,37 @@ def mark_exited(
         )
     except Exception:
         logger.debug("Failed to mark lifecycle sentinel exited", exc_info=True)
+
+
+def mark_host_shutdown_in_progress(home: Optional[Path] = None) -> None:
+    """Annotate the current life's sentinel as a host shutdown in progress.
+
+    Called synchronously from the SIGTERM/SIGINT handler when the signal
+    arrived during a system reboot/halt (see ``host_is_shutting_down`` in
+    :mod:`gateway.run`).  The annotation is written BEFORE the drain begins so
+    that even if systemd SIGKILLs the gateway when the drain hits
+    ``TimeoutStopSec`` — the exact pattern that produced a spurious
+    ``gateway.previous_unclean_exit`` on every host reboot (t_f13b3239) — the
+    next boot's ``record_startup`` reclassifies the death as an expected host
+    shutdown instead of an unclean one.
+
+    Ownership-guarded like :func:`mark_exited`: only touches a sentinel owned
+    by this process.  Idempotent, never raises.
+    """
+    try:
+        sentinel = _read_json(get_lifecycle_sentinel_path(home))
+        if sentinel is not None and sentinel.get("pid") != os.getpid():
+            return
+        # Preserve any existing phase (still "running" at signal time) and
+        # just flip the host_shutdown flag on — we must not overwrite the
+        # phase to "exited" here, or a later graceful mark_exited would be
+        # skipped because the phase already moved.
+        payload = dict(sentinel) if isinstance(sentinel, dict) else {}
+        payload["host_shutdown"] = True
+        payload["pid"] = os.getpid()
+        _write_sentinel(payload, home)
+    except Exception:
+        logger.debug("Failed to mark host-shutdown-in-progress", exc_info=True)
 
 
 def read_prior_exit_label(profile_home: Path) -> str:
