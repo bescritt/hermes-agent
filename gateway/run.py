@@ -35,6 +35,7 @@ import os
 import queue
 import re
 import shlex
+import shutil
 import site
 import sys
 import signal
@@ -6942,6 +6943,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # "stopped", or container_boot refuses to auto-start the gateway
         # on the next boot.
         self._signal_initiated_shutdown = False
+        # Set alongside _signal_initiated_shutdown when the SIGTERM/SIGINT
+        # arrived during a host shutdown/reboot (t_f13b3239). Lets _stop_impl
+        # and _exit_after_graceful_shutdown word the teardown logs as an
+        # expected system shutdown rather than a mysterious "unexpected signal"
+        # — and confirms the sentinel-annotation path fired.
+        self._host_shutdown = False
         self._restart_task_started = False
         self._restart_detached = False
         self._restart_via_service = False
@@ -15113,11 +15120,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # persists "stopped" here; the restarting process brings the
             # gateway back up itself.
             if getattr(self, "_signal_initiated_shutdown", False) and not self._restart_requested:
-                logger.info(
-                    "Gateway stopped by an unexpected signal — persisting "
-                    "gateway_state=running so container_boot auto-starts on "
-                    "the next boot (issue #42675)"
-                )
+                if getattr(self, "_host_shutdown", False):
+                    logger.info(
+                        "Gateway stopped by system shutdown/reboot — persisting "
+                        "gateway_state=running so container_boot auto-starts on "
+                        "the next boot (issue #42675)"
+                    )
+                else:
+                    logger.info(
+                        "Gateway stopped by an unexpected signal — persisting "
+                        "gateway_state=running so container_boot auto-starts on "
+                        "the next boot (issue #42675)"
+                    )
                 self._update_runtime_status("running", self._exit_reason)
             else:
                 self._update_runtime_status("stopped", self._exit_reason)
@@ -30235,6 +30249,98 @@ def _gateway_stderr_formatter() -> logging.Formatter:
     return RedactingFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 
+def host_is_shutting_down() -> bool:
+    """Best-effort detection of an in-progress host shutdown/reboot.
+
+    Used by the SIGTERM/SIGINT handler (t_f13b3239) to reclassify a
+    systemd-sent SIGTERM as an expected host shutdown rather than a spurious
+    "unclean exit".  Returns ``True`` only when there is concrete evidence
+    that the machine is *currently* powering off or rebooting.
+
+    Signal-handler-safe: pure stdlib + cheap filesystem/subprocess probes, no
+    network, no blocking I/O worth mentioning.  Never raises — any failure
+    (e.g. a system without systemd, or a stripped-down container) falls
+    through to ``False`` so we never *suppress* a genuine unclean-exit report
+    on a false positive.  The probes below are chosen specifically to avoid
+    the obvious false positives: ``/run/systemd/shutdown/`` is a long-lived
+    empty directory on running hosts (not evidence of a shutdown in flight),
+    and systemd inhibitor locks there are commonly ``sleep``/``suspend``
+    (handle-lid-switch etc.), not host shutdowns — so neither is treated as a
+    host-shutdown signal on its own.
+
+    Probes, in priority order:
+      1. A real ``scheduled-shutdown`` binary file inside
+         ``/run/systemd/shutdown/``.  systemd writes this *only* when a timed
+         or immediate ``shutdown``/``reboot``/``poweroff`` is queued (it is the
+         serialized "what/when/who" record the shutdown process reads).  Its
+         presence means a halt/reboot is actually pending.  We confirm a
+         regular file (the dir itself is not proof) and, when readable, that
+         the command is a shutdown class (1=poweroff, 2=reboot, 3=halt) rather
+         than a kexec (4) or other non-halt op.
+      2. ``systemctl is-system-running`` == ``stopping`` — the transient live
+         state between shutdown.target being reached and the kernel rebooting.
+         (``degraded``/``running`` on a healthy host is correctly ignored.)
+    """
+    import subprocess
+
+    # 1. Real scheduled-shutdown record.  systemd creates the binary
+    #    ``scheduled-shutdown`` file inside /run/systemd/shutdown/ the moment a
+    #    halt/reboot is queued; it is removed once the action completes.  The
+    #    directory itself exists permanently on running hosts, so we require
+    #    the actual file.
+    try:
+        sd_dir = "/run/systemd/shutdown"
+        if os.path.isdir(sd_dir):
+            for _name in os.listdir(sd_dir):
+                if _name == "scheduled-shutdown":
+                    _path = os.path.join(sd_dir, _name)
+                    try:
+                        if not os.path.isfile(_path):
+                            continue
+                    except OSError:
+                        continue
+                    # The file is a small binary struct; the leading int32 is
+                    # the command (1=poweroff, 2=reboot, 3=halt, 4=kexec...).
+                    # Only poweroff/reboot/halt count as a host shutdown.
+                    try:
+                        with open(_path, "rb") as _fh:
+                            _hdr = _fh.read(4)
+                        if len(_hdr) >= 4:
+                            import struct
+
+                            _cmd = struct.unpack_from("<i", _hdr)[0]
+                            if _cmd in (1, 2, 3):
+                                return True
+                    except (OSError, struct.error):
+                        # Unreadable header but the file exists and is a
+                        # regular file — still strong evidence of a pending
+                        # shutdown.  Prefer to flag rather than miss it.
+                        return True
+    except OSError:
+        pass
+
+    # 2. systemctl is-system-running == "stopping" — the live "we are shutting
+    #    down right now" state.  Healthy hosts report running/degraded, which
+    #    we correctly ignore.
+    try:
+        systemctl = shutil.which("systemctl")
+        if systemctl:
+            out = subprocess.run(
+                [systemctl, "is-system-running"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2,
+            )
+            if out.returncode == 0 and out.stdout.strip() == "stopping":
+                return True
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    return False
+
+
 async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = False, verbosity: Optional[int] = 0) -> bool:
     """
     Start the gateway and run until interrupted.
@@ -30488,6 +30594,32 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     # Set up signal handlers
     def shutdown_signal_handler(received_signal=None):
         nonlocal _signal_initiated_shutdown
+
+        # Host-reboot reclassification (t_f13b3239): on a system reboot/halt,
+        # systemd sends SIGTERM and then SIGKILLs us when the drain hits
+        # TimeoutStopSec.  That leaves the lifecycle sentinel stuck at
+        # phase=running from a dead pid, which the next boot mislabels as an
+        # "unclean exit".  Detect the host-shutdown context SYNCHRONOUSLY here
+        # (before the drain, so it survives a follow-up SIGKILL) and annotate
+        # the sentinel so the next boot reclassifies this as an expected host
+        # shutdown instead.  A genuine crash (kill -9, OOM, non-shutdown
+        # SIGTERM, assertion) takes the unannotated path and stays "unclean".
+        if not planned_takeover and not planned_stop:
+            try:
+                if host_is_shutting_down():
+                    from gateway.lifecycle_ledger import (
+                        mark_host_shutdown_in_progress,
+                    )
+
+                    mark_host_shutdown_in_progress(_hermes_home)
+                    runner._host_shutdown = True
+                    logger.info(
+                        "Host is shutting down/rebooting — annotating lifecycle "
+                        "sentinel so this SIGTERM is reclassified as an expected "
+                        "host shutdown (not an unclean exit)."
+                    )
+            except Exception as _e:
+                logger.debug("host_is_shutting_down check failed: %s", _e)
         # Planned --replace takeover check: when a sibling gateway is
         # taking over via --replace, it wrote a marker naming this PID
         # before sending SIGTERM. If present, treat the signal as a
@@ -30918,10 +31050,17 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     # `hermes gateway stop` and interactive Ctrl+C are handled above as
     # planned stops and should not trigger service-manager revival.
     if _signal_initiated_shutdown and not runner._restart_requested:
-        logger.info(
-            "Exiting with code 1 (signal-initiated shutdown without restart "
-            "request) so systemd Restart=on-failure can revive the gateway."
-        )
+        if getattr(runner, "_host_shutdown", False):
+            logger.info(
+                "Exiting with code 1 (signal-initiated shutdown during a host "
+                "shutdown/reboot — systemd Restart=always will revive the "
+                "gateway on the next boot)."
+            )
+        else:
+            logger.info(
+                "Exiting with code 1 (signal-initiated shutdown without restart "
+                "request) so systemd Restart=on-failure can revive the gateway."
+            )
         return False  # → sys.exit(1) in the caller
 
     # Older restart paths may reach here without ``runner.exit_code`` set.

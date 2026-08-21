@@ -20,6 +20,7 @@ from gateway.lifecycle_ledger import (
     detect_unclean_exit,
     get_lifecycle_sentinel_path,
     mark_exited,
+    mark_host_shutdown_in_progress,
     read_prior_exit_label,
     record_startup,
     sample_memory,
@@ -214,3 +215,91 @@ def test_prior_exit_label_survives_corrupt_sentinel(tmp_path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("garbage", encoding="utf-8")
     assert read_prior_exit_label(tmp_path) == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Host-shutdown reclassification (t_f13b3239)
+# ---------------------------------------------------------------------------
+
+
+def test_mark_host_shutdown_in_progress_annotates_sentinel(tmp_path: Path) -> None:
+    """mark_host_shutdown_in_progress must set host_shutdown=True on the
+    sentinel owned by this process WITHOUT clobbering the phase."""
+    record_startup(home=tmp_path)
+    sentinel = _read_sentinel(tmp_path)
+    assert sentinel["phase"] == "running"
+    assert "host_shutdown" not in sentinel
+
+    mark_host_shutdown_in_progress(home=tmp_path)
+    sentinel = _read_sentinel(tmp_path)
+    assert sentinel["host_shutdown"] is True
+    assert sentinel["phase"] == "running"
+    assert sentinel["pid"] == os.getpid()
+
+
+def test_mark_host_shutdown_in_progress_leaves_foreign_sentinel_alone(
+    tmp_path: Path,
+) -> None:
+    """Ownership guard: a sentinel owned by another pid must not be rewritten."""
+    _write_sentinel(tmp_path, {
+        "phase": "running",
+        "pid": _DEAD_PID,
+        "start_time": 1000.0,
+        "started_at": "2026-07-11T04:30:00+00:00",
+    })
+    mark_host_shutdown_in_progress(home=tmp_path)
+    sentinel = _read_sentinel(tmp_path)
+    assert "host_shutdown" not in sentinel
+
+
+def test_host_shutdown_sentinel_is_reclassified_not_unclean(tmp_path: Path) -> None:
+    """A running sentinel annotated host_shutdown=True by the SIGTERM handler
+    must emit gateway.previous_host_shutdown (NOT previous_unclean_exit)."""
+    _write_sentinel(tmp_path, {
+        "phase": "running",
+        "pid": _DEAD_PID,
+        "start_time": 1000.0,
+        "started_at": "2026-07-11T04:30:00+00:00",
+        "host_shutdown": True,
+    })
+
+    evidence = record_startup(home=tmp_path)
+    assert evidence is not None
+    assert evidence.get("host_shutdown") is True
+
+    records = _exit_diag_records(tmp_path)
+    assert records, "expected a diag record for the reclassified host shutdown"
+    assert all(r["tag"] != "gateway.previous_unclean_exit" for r in records), (
+        "host shutdown must NOT be classified as unclean"
+    )
+    assert any(
+        "host_shutdown" in r["tag"] for r in records
+    ), "host shutdown should emit gateway.previous_host_shutdown"
+    assert any(
+        r["tag"] == "gateway.previous_host_shutdown" for r in records
+    )
+
+    # The reclaimed sentinel must not carry a spurious unclean flag, and
+    # should instead carry the host-shutdown flag forward.
+    sentinel = _read_sentinel(tmp_path)
+    assert sentinel["phase"] == "running"
+    assert sentinel.get("prior_unclean_exit") is not True
+    assert sentinel.get("prior_host_shutdown") is True
+
+
+def test_normal_unclean_death_still_flagged_after_reclass_logic(tmp_path: Path) -> None:
+    """Regression guard: a plain running sentinel with NO host_shutdown flag
+    (genuine SIGKILL / OOM / VM death) still emits gateway.previous_unclean_exit."""
+    _write_sentinel(tmp_path, {
+        "phase": "running",
+        "pid": _DEAD_PID,
+        "start_time": 1000.0,
+        "started_at": "2026-07-11T04:30:00+00:00",
+    })
+    evidence = record_startup(home=tmp_path)
+    assert evidence is not None
+    assert "host_shutdown" not in evidence
+
+    records = _exit_diag_records(tmp_path)
+    assert any(r["tag"] == "gateway.previous_unclean_exit" for r in records)
+    assert not any(r["tag"] == "gateway.previous_host_shutdown" for r in records)

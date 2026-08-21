@@ -199,3 +199,97 @@ class TestResumePendingFreshnessGate:
         assert refreshed.session_id == entry.session_id
         assert refreshed.resume_pending
 
+
+# ---------------------------------------------------------------------------
+# Host-shutdown SIGTERM reclassification (t_f13b3239)
+# ---------------------------------------------------------------------------
+
+class TestHostShutdownRebootReclassification:
+    """On a host-reboot SIGTERM, the gateway must annotate the lifecycle
+    sentinel synchronously so a drain that gets SIGKILLed by systemd's stop
+    timeout is reclassified as an expected host shutdown — not a spurious
+    ``gateway.previous_unclean_exit``."""
+
+    def test_host_is_shutting_down_false_on_healthy_host(self, monkeypatch):
+        """Safety net: host_is_shutting_down() must NOT raise/return True on a
+        normally-running box (the /run/systemd/shutdown empty-dir and the
+        sleep/suspend inhibitor locks must not be false positives)."""
+        import shutil
+        import subprocess
+        import os
+        from gateway import run as gateway_run
+
+        def fake_listdir(path):
+            if path == "/run/systemd/shutdown":
+                return []
+            if path == "/run/systemd/inhibit":
+                return ["1", "2"]
+            return []
+
+        def fake_isdir(path):
+            return path in ("/run/systemd/shutdown", "/run/systemd/inhibit")
+
+        def fake_isfile(path):
+            return False
+
+        def fake_which(cmd):
+            return "/usr/bin/systemctl" if cmd == "systemctl" else None
+
+        def fake_run(args, **kw):
+            class _R:
+                returncode = 0
+                stdout = "running\n"
+            return _R()
+
+        monkeypatch.setattr(os, "listdir", fake_listdir)
+        monkeypatch.setattr(os.path, "isdir", fake_isdir)
+        monkeypatch.setattr(os.path, "isfile", fake_isfile)
+        monkeypatch.setattr(shutil, "which", fake_which)
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        assert gateway_run.host_is_shutting_down() is False
+
+    def test_signal_handler_annotates_sentinel_when_host_shutting_down(
+        self, tmp_path, monkeypatch
+    ):
+        """With host_is_shutting_down() True, the SIGTERM handler must annotate
+        the lifecycle sentinel (surviving a follow-up SIGKILL) so the next boot
+        reclassifies as host shutdown rather than unclean."""
+        import json
+        monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
+        from gateway.lifecycle_ledger import (
+            get_lifecycle_sentinel_path,
+            mark_host_shutdown_in_progress,
+            record_startup,
+        )
+
+        # Simulate the running sentinel that an in-flight gateway holds.
+        record_startup(home=tmp_path)
+        assert "host_shutdown" not in get_lifecycle_sentinel_path(
+            tmp_path
+        ).read_text()
+
+        # The exact lifecycle helper the SIGTERM handler calls.
+        mark_host_shutdown_in_progress(tmp_path)
+
+        sentinel = json.loads(
+            get_lifecycle_sentinel_path(tmp_path).read_text()
+        )
+        assert sentinel["host_shutdown"] is True
+        assert sentinel["phase"] == "running"
+
+        # A SIGKILL mid-drain leaves the sentinel at phase=running with the
+        # host_shutdown flag — the next boot must report host shutdown, NOT
+        # unclean.
+        evidence = record_startup(home=tmp_path)
+        assert evidence is not None
+        assert evidence.get("host_shutdown") is True
+        diag_path = tmp_path / "logs" / "gateway-exit-diag.log"
+        records = [json.loads(l) for l in diag_path.read_text().splitlines()]
+        assert any(
+            r["tag"] == "gateway.previous_host_shutdown" for r in records
+        )
+        assert not any(
+            r["tag"] == "gateway.previous_unclean_exit" for r in records
+        )
+
